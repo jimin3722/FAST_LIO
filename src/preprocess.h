@@ -91,10 +91,24 @@ class Preprocess
   Preprocess();
   ~Preprocess();
   
+  /// ============================================================
+  /// [전처리 함수]
+  /// - 목표: 원본 포인트 클라우드를 특징점으로 변환
+  /// - Livox 포맷: process(CustomMsg) -> pl_surf (지면/평면 포인트)
+  /// - 표준 포맷(Velodyne/Ouster): process(PointCloud2) -> pl_surf
+  /// - set(): 센서 타입, blind spot 거리, 필터 파라미터 설정
+  /// ============================================================
   void process(const livox_ros_driver::CustomMsg::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out);
   void process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out);
   void set(bool feat_en, int lid_type, double bld, int pfilt_num);
 
+  /// ============================================================
+  /// [포인트 클라우드 컨테이너]
+  /// - pl_full: 모든 포인트 (정렬됨)
+  /// - pl_corn: 모서리/엣지 특징점 (곡률 큼)
+  /// - pl_surf: 지면/평면 특징점 (곡률 작음)
+  /// - pl_buff[128]: 각 스캔 라인별 포인트 저장 (최대 128 라인)
+  /// ============================================================
   // sensor_msgs::PointCloud2::ConstPtr pointcloud;
   PointCloudXYZI pl_full, pl_corn, pl_surf;
   PointCloudXYZI pl_buff[128]; //maximum 128 line lidar

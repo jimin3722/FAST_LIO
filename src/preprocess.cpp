@@ -6,6 +6,16 @@
 Preprocess::Preprocess()
   :feature_enabled(0), lidar_type(AVIA), blind(0.01), point_filter_num(1)
 {
+  /// ============================================================
+  /// [전처리 파라미터 초기화]
+  /// - inf_bound: 반사율이 이 값 이상인 포인트 제거 (노이즈)
+  /// - N_SCANS: 라이다 스캔 라인 수 (Livox AVIA = 6)
+  /// - SCAN_RATE: 스캔 회전율 (Hz)
+  /// - disA, disB: 이웃한 포인트 간 거리 임계값 (이상치 제거)
+  /// - p2l_ratio: 포인트-투-라인 거리 비율 (엣지 판단)
+  /// - jump_up/down_limit: 각도 점프 임계값 (rad 단위로 변환)
+  /// - edgea, edgeb: 곡률 임계값 (엣지 판단)
+  /// ============================================================
   inf_bound = 10;
   N_SCANS   = 6;
   SCAN_RATE = 10;
@@ -25,6 +35,7 @@ Preprocess::Preprocess()
   smallp_ratio = 1.2;
   given_offset_time = false;
 
+  /// 도(degree)에서 라디안으로 변환, cos값으로 저장
   jump_up_limit = cos(jump_up_limit/180*M_PI);
   jump_down_limit = cos(jump_down_limit/180*M_PI);
   cos160 = cos(cos160/180*M_PI);
@@ -42,13 +53,26 @@ void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num)
 }
 
 void Preprocess::process(const livox_ros_driver::CustomMsg::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out)
-{  
+{
+  /// ============================================================
+  /// [Livox 센서 포인트 클라우드 처리]
+  /// - avia_handler: Livox 포맷 파싱 및 특징점 추출
+  /// - 출력: pl_surf (지면/평면 특징점)
+  /// ============================================================
   avia_handler(msg);
   *pcl_out = pl_surf;
 }
 
 void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out)
 {
+  /// ============================================================
+  /// [표준 포맷 포인트 클라우드 처리]
+  /// - 타임스탠프 단위 변환 (SEC/MS/US/NS)
+  /// - 센서 타입별 핸들러 호출
+  ///   * OUST64: Ouster 64채널 라이다
+  ///   * VELO16: Velodyne 16채널 라이다
+  ///   * MARSIM: 시뮬레이터 (CARLA 등)
+  /// ============================================================
   switch (time_unit)
   {
     case SEC:
@@ -91,6 +115,14 @@ void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointClo
 
 void Preprocess::avia_handler(const livox_ros_driver::CustomMsg::ConstPtr &msg)
 {
+  /// ============================================================
+  /// [Livox AVIA 특징점 추출]
+  /// 1) 포인트 수집 및 정렬: 각 스캔 라인별 포인트 그룹화
+  /// 2) 특징 판별: 곡률, 거리 변화로 엣지/평면 판별
+  /// 3) 그룹화: 연속된 특징점들을 그룹으로 묶음
+  /// 4) 특징점 추출: 엣지와 평면 포인트 선택
+  /// ============================================================
+  
   pl_surf.clear();
   pl_corn.clear();
   pl_full.clear();
@@ -102,6 +134,7 @@ void Preprocess::avia_handler(const livox_ros_driver::CustomMsg::ConstPtr &msg)
   pl_surf.reserve(plsize);
   pl_full.resize(plsize);
 
+  /// 각 스캔 라인별 버퍼 초기화
   for(int i=0; i<N_SCANS; i++)
   {
     pl_buff[i].clear();
@@ -111,6 +144,7 @@ void Preprocess::avia_handler(const livox_ros_driver::CustomMsg::ConstPtr &msg)
   
   if (feature_enabled)
   {
+    /// 포인트 수집: Livox 포맷 파싱 및 유효성 검사
     for(uint i=1; i<plsize; i++)
     {
       if((msg->points[i].line < N_SCANS) && ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
@@ -119,8 +153,11 @@ void Preprocess::avia_handler(const livox_ros_driver::CustomMsg::ConstPtr &msg)
         pl_full[i].y = msg->points[i].y;
         pl_full[i].z = msg->points[i].z;
         pl_full[i].intensity = msg->points[i].reflectivity;
+        /// curvature 필드: 각 포인트의 스캔 내 상대 시간 저장
+        /// 나중에 IMU undistortion에 사용
         pl_full[i].curvature = msg->points[i].offset_time / float(1000000); //use curvature as time of each laser points
 
+        /// 중복 제거: 이전 포인트와 위치가 다르면 유효한 포인트
         bool is_new = false;
         if((abs(pl_full[i].x - pl_full[i-1].x) > 1e-7) 
             || (abs(pl_full[i].y - pl_full[i-1].y) > 1e-7)

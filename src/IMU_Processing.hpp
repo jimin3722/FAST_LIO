@@ -32,6 +32,14 @@
 const bool time_list(PointType &x, PointType &y) {return (x.curvature < y.curvature);};
 
 /// *************IMU Process and undistortion
+/// ============================================================
+/// [IMU 처리 모듈]
+/// - 역할: IMU 센서 데이터 처리 및 포인트 클라우드 보정(Undistortion)
+/// - IMU 초기화: 첫 10프레임에서 중력(gravity), gyro bias, 가속도 bias 추정
+/// - Undistortion: 포인트 클라우드의 각 포인트를 IMU의 회전 운동으로 보정
+///   (스캔 시간 동안 카메라가 회전했으므로, 각 포인트를 추출된 순간의 자세로 정렬)
+/// - EKF의 프로세스 노이즈 공분산 설정 (gyro/accel 노이즈, bias 노이즈)
+/// ============================================================
 class ImuProcess
 {
  public:
@@ -158,6 +166,16 @@ void ImuProcess::set_acc_bias_cov(const V3D &b_a)
 
 void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, int &N)
 {
+  /// ============================================================
+  /// [IMU 초기화 함수]
+  /// - 목표: 첫 번째 10개 프레임에서 중력, gyro bias, accel bias 계산
+  /// - 절차:
+  ///   1) 첫 프레임: 평균값 저장
+  ///   2) 반복: 가우시안 적응(recursive mean) 으로 평균 계산
+  ///   3) 각 센서의 편차(covariance) 계산
+  ///   4) 마지막: 중력 벡터를 state의 S2 manifold에 반영
+  /// ============================================================
+  
   /** 1. initializing the gravity, gyro bias, acc and gyro covariance
    ** 2. normalize the acceleration measurenments to unit gravity **/
   
@@ -182,9 +200,11 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
     cur_acc << imu_acc.x, imu_acc.y, imu_acc.z;
     cur_gyr << gyr_acc.x, gyr_acc.y, gyr_acc.z;
 
+    /// 재귀적 평균(running average) 계산: mean = mean + (x - mean) / n
     mean_acc      += (cur_acc - mean_acc) / N;
     mean_gyr      += (cur_gyr - mean_gyr) / N;
 
+    /// 분산(variance) 계산: 각 축별 편차 제곱의 합
     cov_acc = cov_acc * (N - 1.0) / N + (cur_acc - mean_acc).cwiseProduct(cur_acc - mean_acc) * (N - 1.0) / (N * N);
     cov_gyr = cov_gyr * (N - 1.0) / N + (cur_gyr - mean_gyr).cwiseProduct(cur_gyr - mean_gyr) * (N - 1.0) / (N * N);
 

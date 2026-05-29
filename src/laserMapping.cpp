@@ -105,6 +105,16 @@ deque<double>                     time_buffer;
 deque<PointCloudXYZI::Ptr>        lidar_buffer;
 deque<sensor_msgs::Imu::ConstPtr> imu_buffer;
 
+/// ============================================================
+/// [포인트 클라우드 컨테이너]
+/// - featsFromMap: 맵에서 추출한 주변 특징점들
+/// - feats_undistort: IMU undistortion 후 바디 좌표계 포인트
+/// - feats_down_body: voxel downsampling 후 바디 좌표계 포인트
+/// - feats_down_world: 월드 좌표계로 변환된 포인트
+/// - normvec: 각 포인트의 법선 벡터 (3D)
+/// - laserCloudOri: EKF 최적화 전 원본 포인트
+/// - corr_normvect: 수렴한 법선 벡터
+/// ============================================================
 PointCloudXYZI::Ptr featsFromMap(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_undistort(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_down_body(new PointCloudXYZI());
@@ -114,9 +124,11 @@ PointCloudXYZI::Ptr laserCloudOri(new PointCloudXYZI(100000, 1));
 PointCloudXYZI::Ptr corr_normvect(new PointCloudXYZI(100000, 1));
 PointCloudXYZI::Ptr _featsArray;
 
+/// Voxel Grid downsampling 필터: 포인트 클라우드 다운샘플링으로 계산량 감소
 pcl::VoxelGrid<PointType> downSizeFilterSurf;
 pcl::VoxelGrid<PointType> downSizeFilterMap;
 
+/// ikd-Tree: 증분식 k-d tree로 포인트 검색 및 범위 쿼리 최적화
 KD_TREE<PointType> ikdtree;
 
 V3F XAxisPoint_body(LIDAR_SP_LEN, 0.0, 0.0);
@@ -165,6 +177,15 @@ inline void dump_lio_state_to_log(FILE *fp)
 
 void pointBodyToWorld_ikfom(PointType const * const pi, PointType * const po, state_ikfom &s)
 {
+    /// ============================================================
+    /// [좌표 변환: 바디 -> 월드 (상태 s 사용)]
+    /// 변환식: p_world = R * (R_L_I * p_lidar + T_L_I) + pos
+    /// - p_lidar: 라이다 좌표계 포인트
+    /// - R_L_I: 라이다 -> IMU 회전 (외접 매개변수)
+    /// - T_L_I: 라이다 -> IMU 위치 (외접 매개변수)
+    /// - R: IMU -> 월드 회전 (현재 추정 자세)
+    /// - pos: 월드 좌표계 위치 (현재 추정 위치)
+    /// ============================================================
     V3D p_body(pi->x, pi->y, pi->z);
     V3D p_global(s.rot * (s.offset_R_L_I*p_body + s.offset_T_L_I) + s.pos);
 
@@ -174,9 +195,12 @@ void pointBodyToWorld_ikfom(PointType const * const pi, PointType * const po, st
     po->intensity = pi->intensity;
 }
 
-
 void pointBodyToWorld(PointType const * const pi, PointType * const po)
 {
+    /// ============================================================
+    /// [좌표 변환: 바디 -> 월드 (전역 상태 사용)]
+    /// state_point에 저장된 추정 위치/자세 사용
+    /// ============================================================
     V3D p_body(pi->x, pi->y, pi->z);
     V3D p_global(state_point.rot * (state_point.offset_R_L_I*p_body + state_point.offset_T_L_I) + state_point.pos);
 
@@ -230,40 +254,68 @@ BoxPointType LocalMap_Points;
 bool Localmap_Initialized = false;
 void lasermap_fov_segment()
 {
+    /// ============================================================
+    /// [Local Map FOV(Field of View) 분할 함수]
+    /// 목표: 센서 주변 일정 범위(cube)만 유지, 멀어진 포인트는 삭제
+    /// - 효과: 맵 크기 제한 -> 메모리/계산 효율 증대
+    /// - 방식: 센서가 이동하면서 큐브를 슬라이딩 윈도우처럼 이동
+    ///        필요 없는 영역의 포인트는 ikd-tree에서 제거
+    /// ============================================================
+    
     cub_needrm.clear();
     kdtree_delete_counter = 0;
     kdtree_delete_time = 0.0;    
     pointBodyToWorld(XAxisPoint_body, XAxisPoint_world);
     V3D pos_LiD = pos_lid;
+    
+    /// 첫 초기화: 센서 위치 주변 큐브 생성
     if (!Localmap_Initialized){
         for (int i = 0; i < 3; i++){
+            /// cube_len: 유지할 로컬 맵 큐브의 한 변 길이
+            /// 센서를 중심으로 ±cube_len/2 범위 설정
             LocalMap_Points.vertex_min[i] = pos_LiD(i) - cube_len / 2.0;
             LocalMap_Points.vertex_max[i] = pos_LiD(i) + cube_len / 2.0;
         }
         Localmap_Initialized = true;
         return;
     }
+    
+    /// 센서와 큐브 가장자리의 거리 계산
     float dist_to_map_edge[3][2];
     bool need_move = false;
     for (int i = 0; i < 3; i++){
+        /// 센서와 최소/최대 경계까지의 거리
         dist_to_map_edge[i][0] = fabs(pos_LiD(i) - LocalMap_Points.vertex_min[i]);
         dist_to_map_edge[i][1] = fabs(pos_LiD(i) - LocalMap_Points.vertex_max[i]);
-        if (dist_to_map_edge[i][0] <= MOV_THRESHOLD * DET_RANGE || dist_to_map_edge[i][1] <= MOV_THRESHOLD * DET_RANGE) need_move = true;
+        /// 임계값 이하면 큐브 이동 필요
+        /// MOV_THRESHOLD: 센서가 경계 1.5*DET_RANGE(450m)에 가까우면 이동
+        if (dist_to_map_edge[i][0] <= MOV_THRESHOLD * DET_RANGE || dist_to_map_edge[i][1] <= MOV_THRESHOLD * DET_RANGE) 
+            need_move = true;
     }
     if (!need_move) return;
+    
+    /// 큐브 이동 (축별로 개별 처리)
     BoxPointType New_LocalMap_Points, tmp_boxpoints;
     New_LocalMap_Points = LocalMap_Points;
+    /// 이동 거리 계산
     float mov_dist = max((cube_len - 2.0 * MOV_THRESHOLD * DET_RANGE) * 0.5 * 0.9, double(DET_RANGE * (MOV_THRESHOLD -1)));
+    
     for (int i = 0; i < 3; i++){
         tmp_boxpoints = LocalMap_Points;
+        
+        /// 센서가 최소 경계 너무 가깝다 -> 큐브를 음의 방향으로 이동
         if (dist_to_map_edge[i][0] <= MOV_THRESHOLD * DET_RANGE){
             New_LocalMap_Points.vertex_max[i] -= mov_dist;
             New_LocalMap_Points.vertex_min[i] -= mov_dist;
+            /// 제거할 박스 영역 저장 (이전 큐브의 최대값 쪽)
             tmp_boxpoints.vertex_min[i] = LocalMap_Points.vertex_max[i] - mov_dist;
             cub_needrm.push_back(tmp_boxpoints);
-        } else if (dist_to_map_edge[i][1] <= MOV_THRESHOLD * DET_RANGE){
+        } 
+        /// 센서가 최대 경계 너무 가깝다 -> 큐브를 양의 방향으로 이동
+        else if (dist_to_map_edge[i][1] <= MOV_THRESHOLD * DET_RANGE){
             New_LocalMap_Points.vertex_max[i] += mov_dist;
             New_LocalMap_Points.vertex_min[i] += mov_dist;
+            /// 제거할 박스 영역 저장 (이전 큐브의 최소값 쪽)
             tmp_boxpoints.vertex_max[i] = LocalMap_Points.vertex_min[i] + mov_dist;
             cub_needrm.push_back(tmp_boxpoints);
         }
@@ -272,38 +324,54 @@ void lasermap_fov_segment()
 
     points_cache_collect();
     double delete_begin = omp_get_wtime();
+    /// 제거할 박스 영역의 포인트들을 ikd-tree에서 삭제
     if(cub_needrm.size() > 0) kdtree_delete_counter = ikdtree.Delete_Point_Boxes(cub_needrm);
     kdtree_delete_time = omp_get_wtime() - delete_begin;
 }
 
 void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg) 
 {
+    /// ============================================================
+    /// [표준 포인트 클라우드 콜백 (sensor_msgs::PointCloud2)]
+    /// - Velodyne, Ouster 등 표준 ROS 포맷 센서용
+    /// - 역할: 포인트 클라우드를 버퍼에 저장하고 메인 루프 깨우기
+    /// ============================================================
     mtx_buffer.lock();
     scan_count ++;
     double preprocess_start_time = omp_get_wtime();
+    
     if (msg->header.stamp.toSec() < last_timestamp_lidar)
     {
+        /// 타임스탬프가 역순이면 버퍼 초기화 (루프백)
         ROS_ERROR("lidar loop back, clear buffer");
         lidar_buffer.clear();
     }
 
+    /// 포인트 클라우드 전처리
     PointCloudXYZI::Ptr  ptr(new PointCloudXYZI());
-    p_pre->process(msg, ptr);
+    p_pre->process(msg, ptr);  /// 노이즈 제거, 다운샘플링, 특징 추출
+    
     lidar_buffer.push_back(ptr);
     time_buffer.push_back(msg->header.stamp.toSec());
     last_timestamp_lidar = msg->header.stamp.toSec();
     s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer.unlock();
-    sig_buffer.notify_all();
+    sig_buffer.notify_all();  /// 메인 루프 깨우기
 }
 
 double timediff_lidar_wrt_imu = 0.0;
 bool   timediff_set_flg = false;
 void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg) 
 {
+    /// ============================================================
+    /// [Livox 포인트 클라우드 콜백 (livox_ros_driver::CustomMsg)]
+    /// - Livox 센서 전용 포맷 처리
+    /// - 추가 기능: 시간 동기화 자동 계산
+    /// ============================================================
     mtx_buffer.lock();
     double preprocess_start_time = omp_get_wtime();
     scan_count ++;
+    
     if (msg->header.stamp.toSec() < last_timestamp_lidar)
     {
         ROS_ERROR("lidar loop back, clear buffer");
@@ -311,11 +379,13 @@ void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg)
     }
     last_timestamp_lidar = msg->header.stamp.toSec();
     
+    /// IMU와 LiDAR의 타임스탠프 동기화 확인
     if (!time_sync_en && abs(last_timestamp_imu - last_timestamp_lidar) > 10.0 && !imu_buffer.empty() && !lidar_buffer.empty() )
     {
         printf("IMU and LiDAR not Synced, IMU time: %lf, lidar header time: %lf \n",last_timestamp_imu, last_timestamp_lidar);
     }
 
+    /// 자동 시간 동기화: IMU와 LiDAR의 시간 차이 계산
     if (time_sync_en && !timediff_set_flg && abs(last_timestamp_lidar - last_timestamp_imu) > 1 && !imu_buffer.empty())
     {
         timediff_set_flg = true;
@@ -324,7 +394,7 @@ void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg)
     }
 
     PointCloudXYZI::Ptr  ptr(new PointCloudXYZI());
-    p_pre->process(msg, ptr);
+    p_pre->process(msg, ptr);  /// 전처리
     lidar_buffer.push_back(ptr);
     time_buffer.push_back(last_timestamp_lidar);
     
@@ -335,11 +405,20 @@ void livox_pcl_cbk(const livox_ros_driver::CustomMsg::ConstPtr &msg)
 
 void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in) 
 {
+    /// ============================================================
+    /// [IMU 센서 콜백]
+    /// - 역할: IMU 데이터를 버퍼에 저장
+    /// - 시간 동기화 처리: 라이다와 IMU의 타임스탬프 동기화
+    /// - 타임스탬프 역순 검사: 이상적 흐름 감지
+    /// ============================================================
     publish_count ++;
     // cout<<"IMU got at: "<<msg_in->header.stamp.toSec()<<endl;
     sensor_msgs::Imu::Ptr msg(new sensor_msgs::Imu(*msg_in));
 
+    /// 시간 차이 보정: time_diff_lidar_to_imu 사용
     msg->header.stamp = ros::Time().fromSec(msg_in->header.stamp.toSec() - time_diff_lidar_to_imu);
+    
+    /// 자동 동기화 모드: timediff_lidar_wrt_imu 사용
     if (abs(timediff_lidar_wrt_imu) > 0.1 && time_sync_en)
     {
         msg->header.stamp = \
@@ -352,6 +431,7 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
 
     if (timestamp < last_timestamp_imu)
     {
+        /// 타임스탬프 루프백 감지 -> 버퍼 초기화
         ROS_WARN("imu loop back, clear buffer");
         imu_buffer.clear();
     }
@@ -367,6 +447,13 @@ double lidar_mean_scantime = 0.0;
 int    scan_num = 0;
 bool sync_packages(MeasureGroup &meas)
 {
+    /// ============================================================
+    /// [센서 데이터 동기화]
+    /// 목표: IMU와 라이다 데이터를 시간 기준으로 동기화
+    /// - 라이다 스캔(lidar_beg_time ~ lidar_end_time)에 해당하는
+    ///   모든 IMU 데이터를 수집
+    /// - 반환: 동기화된 데이터가 준비되면 true
+    /// ============================================================
     if (lidar_buffer.empty() || imu_buffer.empty()) {
         return false;
     }
@@ -377,7 +464,8 @@ bool sync_packages(MeasureGroup &meas)
         meas.lidar = lidar_buffer.front();
         meas.lidar_beg_time = time_buffer.front();
 
-
+        /// 스캔 시간 추정: 포인트의 curvature 필드 사용
+        /// (각 포인트의 스캔 내 상대 시간이 저장됨)
         if (meas.lidar->points.size() <= 1) // time too little
         {
             lidar_end_time = meas.lidar_beg_time + lidar_mean_scantime;
@@ -389,6 +477,7 @@ bool sync_packages(MeasureGroup &meas)
         }
         else
         {
+            /// 스캔 시간 갱신: 이동 평균(exponential moving average)
             scan_num ++;
             lidar_end_time = meas.lidar_beg_time + meas.lidar->points.back().curvature / double(1000);
             lidar_mean_scantime += (meas.lidar->points.back().curvature / double(1000) - lidar_mean_scantime) / scan_num;
@@ -401,6 +490,7 @@ bool sync_packages(MeasureGroup &meas)
         lidar_pushed = true;
     }
 
+    /// IMU 데이터가 라이다 스캔 종료 시간에 도달할 때까지 대기
     if (last_timestamp_imu < lidar_end_time)
     {
         return false;
@@ -409,6 +499,7 @@ bool sync_packages(MeasureGroup &meas)
     /*** push imu data, and pop from imu buffer ***/
     double imu_time = imu_buffer.front()->header.stamp.toSec();
     meas.imu.clear();
+    /// 라이다 스캔 시간 범위에 해당하는 IMU 데이터 수집
     while ((!imu_buffer.empty()) && (imu_time < lidar_end_time))
     {
         imu_time = imu_buffer.front()->header.stamp.toSec();
@@ -426,29 +517,44 @@ bool sync_packages(MeasureGroup &meas)
 int process_increments = 0;
 void map_incremental()
 {
+    /// ============================================================
+    /// [증분식 맵 업데이트]
+    /// 목표: 새로운 포인트를 지도에 추가 (공간 최적화)
+    /// - 다운샘플링: 인접한 포인트는 추가하지 않음 (연산량 감소)
+    /// - 메모리 효율: 중요한 포인트만 선택적으로 추가
+    /// ============================================================
+    
     PointVector PointToAdd;
     PointVector PointNoNeedDownsample;
     PointToAdd.reserve(feats_down_size);
     PointNoNeedDownsample.reserve(feats_down_size);
+    
     for (int i = 0; i < feats_down_size; i++)
     {
-        /* transform to world frame */
+        /* 바디 좌표계 -> 월드 좌표계 변환 */
         pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]));
-        /* decide if need add to map */
+        
+        /* 맵에 추가할지 판단 */
         if (!Nearest_Points[i].empty() && flg_EKF_inited)
         {
             const PointVector &points_near = Nearest_Points[i];
             bool need_add = true;
             BoxPointType Box_of_Point;
             PointType downsample_result, mid_point; 
+            
+            /// Voxel 그리드의 중심점 계산 (다운샘플링 기준)
             mid_point.x = floor(feats_down_world->points[i].x/filter_size_map_min)*filter_size_map_min + 0.5 * filter_size_map_min;
             mid_point.y = floor(feats_down_world->points[i].y/filter_size_map_min)*filter_size_map_min + 0.5 * filter_size_map_min;
             mid_point.z = floor(feats_down_world->points[i].z/filter_size_map_min)*filter_size_map_min + 0.5 * filter_size_map_min;
             float dist  = calc_dist(feats_down_world->points[i],mid_point);
+            
+            /// 포인트가 voxel 중심에서 멀면 다운샘플링 스킵
             if (fabs(points_near[0].x - mid_point.x) > 0.5 * filter_size_map_min && fabs(points_near[0].y - mid_point.y) > 0.5 * filter_size_map_min && fabs(points_near[0].z - mid_point.z) > 0.5 * filter_size_map_min){
                 PointNoNeedDownsample.push_back(feats_down_world->points[i]);
                 continue;
             }
+            
+            /// 근처 점들이 현재 포인트보다 가깝거나 좋으면 추가하지 않음
             for (int readd_i = 0; readd_i < NUM_MATCH_POINTS; readd_i ++)
             {
                 if (points_near.size() < NUM_MATCH_POINTS) break;
@@ -462,11 +568,13 @@ void map_incremental()
         }
         else
         {
+            /// EKF 초기화 전이거나 주변점이 없으면 무조건 추가
             PointToAdd.push_back(feats_down_world->points[i]);
         }
     }
 
     double st_time = omp_get_wtime();
+    /// ikd-tree에 포인트 추가 (true: 다운샘플링 적용, false: 원본 유지)
     add_point_size = ikdtree.Add_Points(PointToAdd, true);
     ikdtree.Add_Points(PointNoNeedDownsample, false); 
     add_point_size = PointToAdd.size() + PointNoNeedDownsample.size();
@@ -637,12 +745,27 @@ void publish_path(const ros::Publisher pubPath)
 
 void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
 {
+    /// ============================================================
+    /// [EKF Measurement Model (관측 모델)]
+    /// 목표: Jacobian matrix H와 residual 계산
+    /// 
+    /// 관측 방정식:
+    ///   z = h(x) + noise
+    ///   여기서 z = 포인트-평면 거리 (measurement)
+    ///        x = EKF 상태 (위치, 자세 등)
+    ///        h() = measurement function (거리 계산)
+    /// 
+    /// Jacobian:
+    ///   H = ∂h/∂x: 관측 함수의 상태에 대한 편미분
+    ///   크기: (m x 12) where m = 유효 특징점 개수
+    /// ============================================================
+    
     double match_start = omp_get_wtime();
     laserCloudOri->clear(); 
     corr_normvect->clear(); 
     total_residual = 0.0; 
 
-    /** closest surface search and residual computation **/
+    /** 1단계: 가장 가까운 평면 찾기 및 잔차 계산 **/
     #ifdef MP_EN
         omp_set_num_threads(MP_PROC_NUM);
         #pragma omp parallel for
@@ -652,7 +775,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         PointType &point_body  = feats_down_body->points[i]; 
         PointType &point_world = feats_down_world->points[i]; 
 
-        /* transform to world frame */
+        /* 바디 좌표계 -> 월드 좌표계 변환 */
         V3D p_body(point_body.x, point_body.y, point_body.z);
         V3D p_global(s.rot * (s.offset_R_L_I*p_body + s.offset_T_L_I) + s.pos);
         point_world.x = p_global(0);
@@ -666,26 +789,37 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
         if (ekfom_data.converge)
         {
-            /** Find the closest surfaces in the map **/
+            /** ikd-tree에서 가장 가까운 NUM_MATCH_POINTS 포인트 검색 **/
             ikdtree.Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis);
+            /// 충분한 근처점이 있고, 거리가 5 미만이면 유효한 점
             point_selected_surf[i] = points_near.size() < NUM_MATCH_POINTS ? false : pointSearchSqDis[NUM_MATCH_POINTS - 1] > 5 ? false : true;
         }
 
         if (!point_selected_surf[i]) continue;
 
+        /// 근처점들로 평면 피팅 (ax + by + cz + d = 0)
         VF(4) pabcd;
         point_selected_surf[i] = false;
         if (esti_plane(pabcd, points_near, 0.1f))
         {
+            /// 포인트에서 평면까지의 거리 계산
+            /// d = (a*x + b*y + c*z + d) / sqrt(a^2 + b^2 + c^2)
+            /// 평면의 법선벡터 = [a, b, c] (이미 정규화됨)
             float pd2 = pabcd(0) * point_world.x + pabcd(1) * point_world.y + pabcd(2) * point_world.z + pabcd(3);
+            
+            /// 신뢰도 가중치: 포인트가 센서에서 멀수록, 평면에서 가까울수록 신뢰도 ↑
+            /// s = 1 - 0.9 * |거리| / ||p|| 
+            /// (센서에서 먼 포인트는 더 큰 불확실성이 있음)
             float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm());
 
             if (s > 0.9)
             {
                 point_selected_surf[i] = true;
+                /// 평면의 법선벡터 저장
                 normvec->points[i].x = pabcd(0);
                 normvec->points[i].y = pabcd(1);
                 normvec->points[i].z = pabcd(2);
+                /// 포인트-평면 거리 저장 (measurement)
                 normvec->points[i].intensity = pd2;
                 res_last[i] = abs(pd2);
             }
@@ -694,6 +828,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     
     effct_feat_num = 0;
 
+    /// 유효한 포인트만 선택
     for (int i = 0; i < feats_down_size; i++)
     {
         if (point_selected_surf[i])
@@ -716,7 +851,23 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     match_time  += omp_get_wtime() - match_start;
     double solve_start_  = omp_get_wtime();
     
-    /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
+    /// ============================================================
+    /// 2단계: Measurement Jacobian 행렬 H와 measurement vector 계산
+    /// 
+    /// Measurement function:
+    ///   h(x) = n^T * (R * (R_L_I * p_L + T_L_I) + pos)
+    ///   여기서:
+    ///   - n: 평면의 법선벡터 (관측값으로부터 계산)
+    ///   - R, pos: 현재 자세 및 위치
+    ///   - R_L_I, T_L_I: 라이다-IMU 외접 매개변수
+    ///   - p_L: 라이다 좌표계 포인트
+    /// 
+    /// Jacobian 계산: H = ∂h/∂x
+    ///   상태 벡터 x = [pos(3), rot(3), offset_R_L_I(3), offset_T_L_I(3), ...]
+    ///   H는 (effct_feat_num x 12) 행렬
+    /// ============================================================
+    
+    /*** Measurement Jacobian matrix H와 measurement vector 계산 ***/
     ekfom_data.h_x = MatrixXd::Zero(effct_feat_num, 12); //23
     ekfom_data.h.resize(effct_feat_num);
 
@@ -724,30 +875,55 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     {
         const PointType &laser_p  = laserCloudOri->points[i];
         V3D point_this_be(laser_p.x, laser_p.y, laser_p.z);
+        
+        /// 반대칭 행렬(Skew-symmetric matrix) 생성
+        /// v = [vx, vy, vz] -> [  0  -vz  vy ]
+        ///                     [ vz   0  -vx ]
+        ///                     [-vy  vx   0  ]
+        /// 용도: 외적 계산 (a × b = [a]_× * b)
         M3D point_be_crossmat;
         point_be_crossmat << SKEW_SYM_MATRX(point_this_be);
+        
+        /// 라이다 좌표계 -> IMU 좌표계 변환
         V3D point_this = s.offset_R_L_I * point_this_be + s.offset_T_L_I;
         M3D point_crossmat;
-        point_crossmat<<SKEW_SYM_MATRX(point_this);
+        point_crossmat << SKEW_SYM_MATRX(point_this);
 
-        /*** get the normal vector of closest surface/corner ***/
+        /*** 가장 가까운 표면/모서리의 법선벡터 ***/
         const PointType &norm_p = corr_normvect->points[i];
         V3D norm_vec(norm_p.x, norm_p.y, norm_p.z);
 
-        /*** calculate the Measuremnt Jacobian matrix H ***/
-        V3D C(s.rot.conjugate() *norm_vec);
-        V3D A(point_crossmat * C);
-        if (extrinsic_est_en)
+        /*** Jacobian 행렬 H 계산 ***/
+        /// h(x) = n^T * (R * p_IMU + pos) 를 상태로 미분
+        /// 
+        /// ∂h/∂pos = n^T (= [nx, ny, nz])
+        /// ∂h/∂rot = ∂/∂rot [n^T * R * p_IMU]
+        ///         = ∂R/∂rot * p_IMU 를 방향 미분
+        ///         ≈ R * [p_IMU]_× 의 행렬곱
+        ///         = A = [point_crossmat * C]
+        /// 
+        /// C = R^T * n (월드 좌표계 -> 로컬 좌표계 법선벡터)
+        /// A = [p_IMU]_× * C (회전에 대한 미분)
+        /// B = [p_L]_× * R_L_I^T * C (외접 회전에 대한 미분)
+        
+        V3D C(s.rot.conjugate() *norm_vec);  /// R^T * n (로컬 법선벡터)
+        V3D A(point_crossmat * C);            /// [p_IMU]_× * C
+        
+        if (extrinsic_est_en)  /// 외접 매개변수 추정 모드
         {
-            V3D B(point_be_crossmat * s.offset_R_L_I.conjugate() * C); //s.rot.conjugate()*norm_vec);
+            V3D B(point_be_crossmat * s.offset_R_L_I.conjugate() * C);
+            /// H = [∂h/∂pos | ∂h/∂rot | ∂h/∂R_L_I | ∂h/∂T_L_I]
+            /// H = [norm_p | A | B | C]
             ekfom_data.h_x.block<1, 12>(i,0) << norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(A), VEC_FROM_ARRAY(B), VEC_FROM_ARRAY(C);
         }
-        else
+        else  /// 외접 매개변수 고정 모드
         {
+            /// H = [∂h/∂pos | ∂h/∂rot | 0 | 0]
             ekfom_data.h_x.block<1, 12>(i,0) << norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(A), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
         }
 
-        /*** Measuremnt: distance to the closest surface/corner ***/
+        /*** Measurement: 포인트에서 평면까지의 거리 ***/
+        /// z = -거리 (음수: 최소화 목표로 설정)
         ekfom_data.h(i) = -norm_p.intensity;
     }
     solve_time += omp_get_wtime() - solve_start_;

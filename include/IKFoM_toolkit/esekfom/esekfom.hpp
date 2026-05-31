@@ -102,10 +102,26 @@ struct dyn_runtime_share_datastruct
 	Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> R;
 };
 
+// state              : EKF가 추정하는 manifold 상태 타입
+// process_noise_dof  : process noise 벡터 차원
+// input              : propagation에 들어가는 입력 타입(IMU acc/gyro 등)
+// measurement         : measurement update에 쓰는 관측 타입
+// measurement_noise_dof: measurement noise 벡터 차원
 template<typename state, int process_noise_dof, typename input = state, typename measurement=state, int measurement_noise_dof=0>
 class esekf{
 
 	typedef esekf self;
+	// n = state::DOF
+	//   error-state / tangent space 차원이다.
+	//   covariance P_, Kalman update의 dx 등은 이 차원을 사용한다.
+	//
+	// m = state::DIM
+	//   manifold를 실제로 적분할 때 쓰는 flat derivative 차원이다.
+	//   SO3는 DOF=3, DIM=3으로 같지만, S2는 DOF=2, DIM=3이라 n과 m이 달라질 수 있다.
+	//   FAST-LIO의 state_ikfom은 grav가 S2라서 n=23, m=24가 된다.
+	//
+	// l = measurement::DOF
+	//   정적 measurement 타입을 사용할 때의 관측 차원이다.
 	enum{
 		n = state::DOF, m = state::DIM, l = measurement::DOF
 	};
@@ -116,6 +132,8 @@ public:
 	typedef Matrix<scalar_type, n, n> cov;
 	typedef Matrix<scalar_type, m, n> cov_;
 	typedef SparseMatrix<scalar_type> spMt;
+	// vectorized_state: error-state 벡터. 크기 n x 1.
+	// flatted_state   : 상태 시간미분 f(x,u). 크기 m x 1.
 	typedef Matrix<scalar_type, n, 1> vectorized_state;
 	typedef Matrix<scalar_type, m, 1> flatted_state;
 	typedef flatted_state processModel(state &, const input &);
@@ -277,6 +295,10 @@ public:
 
 	// iterated error state EKF propogation
 	void predict(double &dt, processnoisecovariance &Q, const input &i_in){
+		// 1) 현재 상태 x_와 입력 i_in(IMU acc/gyro 등)을 이용해 연속시간 동역학과 Jacobian을 계산한다.
+		//    f_      : 상태의 시간 미분값 dx/dt
+		//    f_x_    : 동역학을 상태에 대해 미분한 행렬
+		//    f_w_    : 동역학을 process noise에 대해 미분한 행렬
 		flatted_state f_ = f(x_, i_in);
 		cov_ f_x_ = f_x(x_, i_in);
 		cov f_x_final;
@@ -284,8 +306,12 @@ public:
 		Matrix<scalar_type, m, process_noise_dof> f_w_ = f_w(x_, i_in);
 		Matrix<scalar_type, n, process_noise_dof> f_w_final;
 		state x_before = x_;
+		// 2) manifold 상태를 dt만큼 전파한다.
+		//    일반 vector 상태는 x + f * dt, SO3/S2 상태는 각 manifold의 oplus 연산으로 적분된다.
 		x_.oplus(f_, dt);
 
+		// 3) state 내부 저장 순서(dim)와 error-state 벡터 인덱스(idx)를 맞춰
+		//    일반 vector 상태의 Jacobian 블록을 최종 error-state Jacobian으로 옮긴다.
 		F_x1 = cov::Identity();
 		for (std::vector<std::pair<std::pair<int, int>, int> >::iterator it = x_.vect_state.begin(); it != x_.vect_state.end(); it++) {
 			int idx = (*it).first.first;
@@ -302,6 +328,8 @@ public:
 		}
 		Matrix<scalar_type, 3, 3> res_temp_SO3;
 		MTK::vect<3, scalar_type> seg_SO3;
+		// 4) SO3(회전) 상태의 error 전파 Jacobian을 manifold 형태에 맞게 보정한다.
+		//    회전은 단순 덧셈이 아니므로 exp()/A_matrix()를 이용해 tangent space Jacobian을 구성한다.
 		for (std::vector<std::pair<int, int> >::iterator it = x_.SO3_state.begin(); it != x_.SO3_state.end(); it++) {
 			int idx = (*it).first;
 			int dim = (*it).second;
@@ -320,6 +348,9 @@ public:
 		#else
 			F_x1.template block<3, 3>(idx, idx) = res.toRotationMatrix();
 		#endif			
+			// f_x_는 get_f/df_dx가 반환한 raw Jacobian이고, SO3 미분 성분은 3D tangent 변화량으로 들어 있다.
+			// 회전은 단순 덧셈 상태가 아니므로, A_matrix로 propagation 전후 tangent space 차이를 보정한 뒤
+			// covariance propagation에 쓸 최종 error-state Jacobian f_x_final에 넣는다.
 			res_temp_SO3 = MTK::A_matrix(seg_SO3);
 			for(int i = 0; i < n; i++){
 				f_x_final. template block<3, 1>(idx, i) = res_temp_SO3 * (f_x_. template block<3, 1>(dim, i));	
@@ -333,6 +364,8 @@ public:
 		Matrix<scalar_type, 2, 3> res_temp_S2;
 		Matrix<scalar_type, 2, 2> res_temp_S2_;
 		MTK::vect<3, scalar_type> seg_S2;
+		// 5) S2(구면, 예: gravity 방향) 상태도 tangent space가 2차원이므로
+		//    Nx/Mx 변환을 사용해 3D 변화량을 2D error-state Jacobian으로 투영한다.
 		for (std::vector<std::pair<int, int> >::iterator it = x_.S2_state.begin(); it != x_.S2_state.end(); it++) {
 			int idx = (*it).first;
 			int dim = (*it).second;
@@ -359,6 +392,9 @@ public:
 
 			Eigen::Matrix<scalar_type, 3, 3> x_before_hat;
 			x_before.S2_hat(x_before_hat, idx);
+			// S2 상태는 nominal 표현은 3D지만 error-state는 2D tangent space이다.
+			// res_temp_S2는 3D S2 변화량을 현재 tangent 좌표계의 2D error 변화량으로 투영하는 Jacobian이다.
+			// 그래서 f_x_(3 x n) 블록을 곱해 f_x_final(2 x n) 블록으로 변환한다.
 			res_temp_S2 = -Nx * res.toRotationMatrix() * x_before_hat*MTK::A_matrix(seg_S2).transpose();
 			
 			for(int i = 0; i < n; i++){
@@ -371,12 +407,18 @@ public:
 		}
 	
 	#ifdef USE_sparse
+		// 6) 공분산 propagation:
+		//    P = F * P * F^T + G * Q * G^T
+		//    여기서 F는 상태 전파 Jacobian, G는 process noise Jacobian이다.
 		f_x_1.makeCompressed();
 		spMt f_x2 = f_x_final.sparseView();
 		spMt f_w1 = f_w_final.sparseView();
 		spMt xp = f_x_1 + f_x2 * dt;
 		P_ = xp * P_ * xp.transpose() + (f_w1 * dt) * Q * (f_w1 * dt).transpose();
 	#else
+		// 6) 공분산 propagation:
+		//    P = F * P * F^T + G * Q * G^T
+		//    F_x1 += f_x_final * dt 는 연속시간 Jacobian을 1차 근사로 이산화한 것이다.
 		F_x1 += f_x_final * dt;
 		P_ = (F_x1) * P_ * (F_x1).transpose() + (dt * f_w_final) * Q * (dt * f_w_final).transpose();
 	#endif
@@ -840,6 +882,8 @@ public:
 				}
 
 				res_temp_SO3 = MTK::A_matrix(seg_SO3).transpose();
+				// 현재 iterated state와 propagated state의 SO3 tangent 좌표계 차이를 보정한다.
+				// dx_new와 P_의 SO3 block을 현재 선형화 좌표계에 맞게 회전시킨다.
 				dx_new.template block<3, 1>(idx, 0) = res_temp_SO3 * dx_new.template block<3, 1>(idx, 0);
 				for(int i = 0; i < n; i++){
 					P_. template block<3, 1>(idx, i) = res_temp_SO3 * (P_. template block<3, 1>(idx, i));	
@@ -863,6 +907,8 @@ public:
 				x_.S2_Nx_yy(Nx, idx);
 				x_propagated.S2_Mx(Mx, seg_S2, idx);
 				res_temp_S2 = Nx * Mx; 
+				// S2 상태는 error가 2D tangent space에 있으므로,
+				// propagated 기준의 S2 error/covariance를 현재 S2 tangent 좌표계로 변환한다.
 				dx_new.template block<2, 1>(idx, 0) = res_temp_S2 * dx_new.template block<2, 1>(idx, 0);
 				for(int i = 0; i < n; i++){
 					P_. template block<2, 1>(idx, i) = res_temp_S2 * (P_. template block<2, 1>(idx, i));	
@@ -1618,10 +1664,15 @@ public:
 	//iterated error state EKF update modified for one specific system.
 	void update_iterated_dyn_share_modified(double R, double &solve_time) {
 		
+		// FAST-LIO 전용 iterated ESKF measurement update.
+		// h_dyn_share()가 현재 상태 x_에서 LiDAR point-to-plane residual h와 Jacobian H를 동적으로 구성하고,
+		// 이 함수는 그 residual을 이용해 상태를 반복 보정한다.
 		dyn_share_datastruct<scalar_type> dyn_share;
 		dyn_share.valid = true;
 		dyn_share.converge = true;
 		int t = 0;
+		// propagation 직후 상태/공분산을 update 기준점으로 저장한다.
+		// iterated update에서는 매 반복마다 이 propagated state 기준의 error dx를 다시 계산한다.
 		state x_propagated = x_;
 		cov P_propagated = P_;
 		int dof_Measurement; 
@@ -1633,6 +1684,8 @@ public:
 		for(int i=-1; i<maximum_iter; i++)
 		{
 			dyn_share.valid = true;	
+			// 현재 선형화 지점 x_에서 LiDAR measurement model을 다시 계산한다.
+			// FAST-LIO에서는 여기서 nearest search, plane fitting, residual h, Jacobian h_x가 만들어진다.
 			h_dyn_share(x_, dyn_share);
 
 			if(! dyn_share.valid)
@@ -1649,11 +1702,15 @@ public:
 			double solve_start = omp_get_wtime();
 			dof_Measurement = h_x_.rows();
 			vectorized_state dx;
+			// propagated state와 현재 iterated state 사이의 error-state dx를 구한다.
+			// manifold 상태(SO3/S2)는 boxminus로 tangent error를 계산한다.
 			x_.boxminus(dx, x_propagated);
 			dx_new = dx;
 			
 			
 			
+			// 매 반복은 propagation covariance에서 다시 시작한다.
+			// 이후 현재 선형화 지점의 tangent space에 맞도록 SO3/S2 block을 보정한다.
 			P_ = P_propagated;
 			
 			Matrix<scalar_type, 3, 3> res_temp_SO3;
@@ -1735,6 +1792,9 @@ public:
 				h_x_cur.col(11) = h_x_.col(11);
 				*/
 				
+				// 일반 Kalman gain 형태:
+				// K = P H^T (H P H^T + R I)^-1
+				// 코드에서는 scalar measurement noise R을 사용하고, 계산 안정성을 위해 /R 형태로 정리했다.
 				Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> K_ = P_ * h_x_cur.transpose() * (h_x_cur * P_ * h_x_cur.transpose()/R + Eigen::Matrix<double, Dynamic, Dynamic>::Identity(dof_Measurement, dof_Measurement)).inverse()/R;
 				K_h = K_ * dyn_share.h;
 				K_x = K_ * h_x_cur;
@@ -1801,6 +1861,9 @@ public:
 				*/
 				cov P_inv = P_temp.inverse();
 				//std::cout << "line 1781" << std::endl;
+				// 측정 차원이 상태 차원보다 큰 경우가 일반적이므로 information form으로 gain 관련 항을 계산한다.
+				// K_h = (H^T H + P^-1)^-1 H^T h
+				// K_x = (H^T H + P^-1)^-1 H^T H
 				K_h = P_inv. template block<n, 12>(0, 0) * h_x_.transpose() * dyn_share.h;
 				//std::cout << "line 1780" << std::endl;
 				//cov HTH_cur = cov::Zero();
@@ -1812,10 +1875,15 @@ public:
 			}
 
 			//K_x = K_ * h_x_;
+			// iterated EKF의 error-state increment.
+			// K_h는 measurement residual에 의한 보정량이고,
+			// (K_x - I) * dx_new는 현재 iterated state가 propagated state에서 떨어진 정도를 반영하는 재선형화 보정항이다.
 			Matrix<scalar_type, n, 1> dx_ = K_h + (K_x - Matrix<scalar_type, n, n>::Identity()) * dx_new; 
 			state x_before = x_;
+			// error-state increment dx_를 manifold state x_에 boxplus로 적용한다.
 			x_.boxplus(dx_);
 			dyn_share.converge = true;
+			// 각 상태 성분의 보정량이 limit보다 작으면 수렴으로 판단한다.
 			for(int i = 0; i < n ; i++)
 			{
 				if(std::fabs(dx_[i]) > limit[i])
@@ -1833,6 +1901,8 @@ public:
 
 			if(t > 1 || i == maximum_iter - 1)
 			{
+				// 수렴했거나 최대 반복에 도달하면 최종 covariance를 갱신한다.
+				// 마지막 dx_ 적용 후 tangent 좌표계가 바뀌므로, SO3/S2 block을 다시 보정한 뒤 P를 update한다.
 				L_ = P_;
 				//std::cout << "iteration time" << t << "," << i << std::endl; 
 				Matrix<scalar_type, 3, 3> res_temp_SO3;
@@ -1921,6 +1991,8 @@ public:
 				// }
 				// else
 				//{
+					// Joseph form을 단순화한 형태의 covariance update.
+					// FAST-LIO 측정 Jacobian은 앞 12개 error-state에 대해서만 구성되므로 해당 block만 사용한다.
 					P_ = L_ - K_x.template block<n, 12>(0, 0) * P_.template block<12, n>(0, 0);
 				//}
 				solve_time += omp_get_wtime() - solve_start;

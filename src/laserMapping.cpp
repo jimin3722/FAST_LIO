@@ -140,6 +140,13 @@ M3D Lidar_R_wrt_IMU(Eye3d);
 
 /*** EKF inputs and output ***/
 MeasureGroup Measures;
+/// FAST-LIO의 Error-State Extended Kalman Filter 객체
+/// - state_ikfom : EKF가 추정하는 전체 상태
+///   (위치, 자세, 속도, gyro/acc bias, 중력, LiDAR-IMU extrinsic 등)
+/// - 12          : process noise 차원
+///   gyro noise(3), acc noise(3), gyro bias noise(3), acc bias noise(3)를 합친 값
+/// - input_ikfom : IMU 입력 모델
+///   p_imu->Process()에서 IMU propagation을 수행할 때 gyro/acc 입력을 EKF 동역학에 전달
 esekfom::esekf<state_ikfom, 12, input_ikfom> kf;
 state_ikfom state_point;
 vect3 pos_lid;
@@ -931,9 +938,14 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
 int main(int argc, char** argv)
 {
+    /*** ROS 노드 초기화 ***/
+    /// 노드 이름을 laserMapping으로 등록하고, 이후 파라미터/토픽 접근에 사용할 NodeHandle을 생성한다.
     ros::init(argc, argv, "laserMapping");
     ros::NodeHandle nh;
 
+    /*** ROS 파라미터 로딩 ***/
+    /// launch/yaml에서 설정한 FAST-LIO 동작 옵션을 읽고, 값이 없으면 마지막 인자를 기본값으로 사용한다.
+    /// publish/*: 결과 토픽 발행 여부, common/*: 입력 토픽과 시간 동기화, mapping/*: 맵/필터/EKF 관련 설정.
     nh.param<bool>("publish/path_en",path_en, true);
     nh.param<bool>("publish/scan_publish_en",scan_pub_en, true);
     nh.param<bool>("publish/dense_publish_en",dense_pub_en, true);
@@ -971,17 +983,24 @@ int main(int argc, char** argv)
     p_pre->lidar_type = lidar_type;
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
     
+    /*** 경로 메시지 기본 frame 설정 ***/
+    /// publish_path()에서 누적 trajectory를 camera_init 좌표계 기준으로 발행한다.
     path.header.stamp    = ros::Time::now();
     path.header.frame_id ="camera_init";
 
     /*** variables definition ***/
+    /// 메인 루프에서 성능 측정, EKF 수렴 여부, 프레임 수 등을 기록하기 위한 변수들.
     int effect_feat_num = 0, frame_num = 0;
     double deltaT, deltaR, aver_time_consu = 0, aver_time_icp = 0, aver_time_match = 0, aver_time_incre = 0, aver_time_solve = 0, aver_time_const_H_time = 0;
     bool flg_EKF_converged, EKF_stop_flg = 0;
     
+    /*** LiDAR 시야각 계산 ***/
+    /// 실제 설정값보다 약간 넓게 잡되, 180도에 너무 가까워지지 않도록 제한한다.
     FOV_DEG = (fov_deg + 10.0) > 179.9 ? 179.9 : (fov_deg + 10.0);
     HALF_FOV_COS = cos((FOV_DEG) * 0.5 * PI_M / 180.0);
 
+    /*** 포인트 클라우드 버퍼와 voxel filter 초기화 ***/
+    /// 선택 플래그/잔차 배열을 기본값으로 채우고, scan/map downsample leaf size를 설정한다.
     _featsArray.reset(new PointCloudXYZI());
 
     memset(point_selected_surf, true, sizeof(point_selected_surf));
@@ -991,6 +1010,9 @@ int main(int argc, char** argv)
     memset(point_selected_surf, true, sizeof(point_selected_surf));
     memset(res_last, -1000.0f, sizeof(res_last));
 
+    /*** LiDAR-IMU 외부 파라미터와 IMU noise 설정 ***/
+    /// extrinsic_T/R은 LiDAR 좌표계를 IMU 좌표계로 변환할 때 사용된다.
+    /// gyro/acc covariance는 IMU propagation 단계의 process noise로 사용된다.
     Lidar_T_wrt_IMU<<VEC_FROM_ARRAY(extrinT);
     Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
     p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
@@ -1001,9 +1023,11 @@ int main(int argc, char** argv)
     p_imu->lidar_type = lidar_type;
     double epsi[23] = {0.001};
     fill(epsi, epsi+23, 0.001);
+    /// 동역학 모델(get_f), Jacobian(df_dx/df_dw), 측정 모델(h_share_model)을 EKF에 연결한다.
     kf.init_dyn_share(get_f, df_dx, df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);
 
     /*** debug record ***/
+    /// 디버그/성능 로그 파일을 열어 pose, 상태 추정값, timing 정보를 기록한다.
     FILE *fp;
     string pos_log_dir = root_dir + "/Log/pos_log.txt";
     fp = fopen(pos_log_dir.c_str(),"w");
@@ -1018,6 +1042,8 @@ int main(int argc, char** argv)
         cout << "~~~~"<<ROOT_DIR<<" doesn't exist" << endl;
 
     /*** ROS subscribe initialization ***/
+    /// LiDAR 종류에 따라 Livox 전용 callback 또는 일반 PointCloud callback을 선택한다.
+    /// 아래 publisher들은 보정된 cloud, body-frame cloud, odometry, path 등을 외부 노드/RViz로 내보낸다.
     ros::Subscriber sub_pcl = p_pre->lidar_type == AVIA ? \
         nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
@@ -1035,6 +1061,8 @@ int main(int argc, char** argv)
     ros::Publisher pubPath          = nh.advertise<nav_msgs::Path> 
             ("/path", 100000);
 //------------------------------------------------------------------------------------------------------
+    /*** 메인 처리 루프 준비 ***/
+    /// Ctrl+C(SIGINT)를 직접 처리하고, ros::spinOnce() 기반으로 LiDAR/IMU 버퍼를 주기적으로 확인한다.
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
     bool status = ros::ok();
@@ -1042,10 +1070,12 @@ int main(int argc, char** argv)
     {
         if (flg_exit) break;
         ros::spinOnce();
+        /// LiDAR 한 프레임과 그 시간 구간에 해당하는 IMU 데이터를 묶을 수 있을 때만 SLAM 업데이트를 수행한다.
         if(sync_packages(Measures)) 
         {
             if (flg_first_scan)
             {
+                /// 첫 LiDAR timestamp를 기준 시간으로 저장하고, IMU 처리기의 초기 시간도 맞춘다.
                 first_lidar_time = Measures.lidar_beg_time;
                 p_imu->first_lidar_time = first_lidar_time;
                 flg_first_scan = false;
@@ -1061,7 +1091,12 @@ int main(int argc, char** argv)
             svd_time   = 0;
             t0 = omp_get_wtime();
 
+            /*** IMU propagation 및 point undistortion ***/
+            /// IMU 적분으로 현재 상태를 예측하고, LiDAR 스캔 내 motion distortion을 보정한다.
             p_imu->Process(Measures, kf, feats_undistort);
+            
+            /// EKF 내부의 예측 상태
+            /// LiDAR measurement update 전이므로 IMU propagation임.
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
@@ -1071,6 +1106,7 @@ int main(int argc, char** argv)
                 continue;
             }
 
+            /// 초기 몇 초 동안은 EKF 업데이트 안정화를 위해 init 상태로 취급한다.
             flg_EKF_inited = (Measures.lidar_beg_time - first_lidar_time) < INIT_TIME ? \
                             false : true;
             /*** Segment the map in lidar FOV ***/
@@ -1096,6 +1132,7 @@ int main(int argc, char** argv)
                 }
                 continue;
             }
+            /// 기존 map kd-tree의 유효 포인트 수와 업데이트 전 크기를 기록한다.
             int featsFromMapNum = ikdtree.validnum();
             kdtree_size_st = ikdtree.size();
             
@@ -1134,6 +1171,8 @@ int main(int argc, char** argv)
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            
+            /// LiDAR point-to-plane residual로 EKF update가 끝난 뒤, 보정된 최신 상태를 다시 가져온다.
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
@@ -1141,7 +1180,6 @@ int main(int argc, char** argv)
             geoQuat.y = state_point.rot.coeffs()[1];
             geoQuat.z = state_point.rot.coeffs()[2];
             geoQuat.w = state_point.rot.coeffs()[3];
-
             double t_update_end = omp_get_wtime();
 
             /******* Publish odometry *******/
@@ -1153,6 +1191,7 @@ int main(int argc, char** argv)
             t5 = omp_get_wtime();
             
             /******* Publish points *******/
+            /// 설정된 옵션에 따라 path, world-frame cloud, body-frame cloud를 발행하거나 PCD 저장 버퍼에 누적한다.
             if (path_en)                         publish_path(pubPath);
             if (scan_pub_en || pcd_save_en)      publish_frame_world(pubLaserCloudFull);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body);
@@ -1195,6 +1234,7 @@ int main(int argc, char** argv)
     }
 
     /**************** save map ****************/
+    /// 종료 시 누적된 point cloud가 있고 pcd 저장 옵션이 켜져 있으면 scans.pcd로 저장한다.
     /* 1. make sure you have enough memories
     /* 2. pcd save will largely influence the real-time performences **/
     if (pcl_wait_save->size() > 0 && pcd_save_en)
@@ -1211,6 +1251,7 @@ int main(int argc, char** argv)
 
     if (runtime_pos_log)
     {
+        /// runtime_pos_log가 켜져 있으면 프레임별 처리 시간과 kd-tree 통계를 csv로 저장한다.
         vector<double> t, s_vec, s_vec2, s_vec3, s_vec4, s_vec5, s_vec6, s_vec7;    
         FILE *fp2;
         string log_dir = root_dir + "/Log/fast_lio_time_log.csv";

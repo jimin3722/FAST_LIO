@@ -248,6 +248,11 @@ Eigen::Matrix<typename Base::scalar, 3, 3> A_matrix(const Base & v){
 
 template<class scalar, int n>
 scalar exp(vectview<scalar, n> result, vectview<const scalar, n> vec, const scalar& scale = 1) {
+	// Lie group exponential map에서 quaternion/SO(n)의 exp 성분을 만든다.
+	// theta = scale * ||vec|| 라고 하면:
+	//   return = cos(theta)
+	//   result = sinc(theta) * scale * vec = sin(theta) / theta * scale * vec
+	// SO3에서는 scale=1/2로 호출되어 quaternion [w, xyz] = [cos(||phi||/2), sin(||phi||/2)/||phi|| * phi]가 된다.
 	scalar norm2 = vec.squaredNorm();
 	std::pair<scalar, scalar> cos_sinc = cos_sinc_sqrt(scale*scale * norm2);
 	scalar mult = cos_sinc.second * scale; 

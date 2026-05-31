@@ -22,6 +22,7 @@ typedef MTK::vect<2, double> vect2;
 
 /// state_ikfom: EKF의 상태 벡터 정의 (총 23개 자유도)
 /// pos(3) + rot(3) + offset_R_L_I(3) + offset_T_L_I(3) + vel(3) + bg(3) + ba(3) + grav(2) = 23
+/// 주의: grav는 실제 계산에서는 3D 벡터로 쓰이지만, 크기(|g|=9.8)는 고정된 S2 매니폴드 상태라 error-state 자유도는 2이다.
 MTK_BUILD_MANIFOLD(state_ikfom,
 ((vect3, pos))              ///< 세계 좌표계에서 센서 위치 (3D)
 ((SO3, rot))                ///< 세계 좌표계 -> 센서 좌표계 회전 (SO3)
@@ -30,7 +31,7 @@ MTK_BUILD_MANIFOLD(state_ikfom,
 ((vect3, vel))              ///< 세계 좌표계에서 속도 (3D)
 ((vect3, bg))               ///< 자이로 바이어스 (3D)
 ((vect3, ba))               ///< 가속도 바이어스 (3D)
-((S2, grav))                ///< 중력 벡터 (크기=9.8, S2 매니폴드 위)
+((S2, grav))                ///< 중력 벡터: nominal 표현은 3D, error 표현은 S2 접평면의 2D
 );
 
 /// input_ikfom: IMU 센서 입력
@@ -64,12 +65,14 @@ MTK::get_cov<process_noise_ikfom>::type process_noise_cov()
 /// 상태 방정식 형태:
 ///   dx/dt = f(x, u) = [
 ///     dx = v                         (위치의 미분 = 속도)
-///     dv = R*(a - ba) + g            (속도의 미분 = 가속도)
+///     dv = R*(a - ba) + g            (속도의 미분 = 가속도, 여기서 g는 nominal 3D 중력 벡터)
 ///     drot = ω                       (회전의 미분 = 각속도)
 ///     d_bg = 0                       (자이로 바이어스는 상수로 가정)
 ///     d_ba = 0                       (가속도 바이어스는 상수로 가정)
 ///     d_g = 0                        (중력은 상수로 가정)
 ///   ]
+/// 주의: get_f()는 이산 변위 p = p0 + v*dt + 0.5*a*dt^2 를 직접 계산하지 않는다.
+/// 여기서는 연속시간 미분 p_dot=v, v_dot=a만 반환하고, 실제 dt 적분은 esekf::predict()의 x_.oplus(f_, dt)에서 수행된다.
 Eigen::Matrix<double, 24, 1> get_f(state_ikfom &s, const input_ikfom &in)
 {
 	Eigen::Matrix<double, 24, 1> res = Eigen::Matrix<double, 24, 1>::Zero();
@@ -84,8 +87,12 @@ Eigen::Matrix<double, 24, 1> get_f(state_ikfom &s, const input_ikfom &in)
 	vect3 a_inertial = s.rot * (in.acc-s.ba); 
 	
 	for(int i = 0; i < 3; i++ ){
+		/// 위치 변화량이 아니라 위치의 시간 미분 p_dot이다.
+		/// 따라서 0.5*a*dt^2를 넣지 않고, 현재 속도 v만 반환한다.
 		res(i) = s.vel[i];                      ///< 위치 변화 = 속도
 		res(i + 3) =  omega[i];                 ///< 회전 변화 = 각속도 (SO3의 경우 다르게 처리됨)
+		/// s.grav는 S2 상태지만 nominal 값은 [gx, gy, gz] 3D로 저장된다.
+		/// 따라서 속도 미분 dv/dt를 계산할 때는 각 축의 중력 성분을 그대로 더한다.
 		res(i + 12) = a_inertial[i] + s.grav[i]; ///< 속도 변화 = 회전된 가속도 + 중력
 	}
 	return res;
@@ -127,12 +134,13 @@ Eigen::Matrix<double, 24, 23> df_dx(state_ikfom &s, const input_ikfom &in)
 	/// d(R*(a-ba))/d(ba) = -R (음의 회전 행렬)
 	cov.template block<3, 3>(12, 18) = -s.rot.toRotationMatrix();
 	
-	/// ∂(dv)/∂(grav): 중력의 S2 매니폴드 특성으로 인한 자코비안
-	/// S2는 2차원 매니폴드이므로 3x2 행렬 필요
-	/// S2_Mx: S2 매니폴드에서의 접선 공간(tangent space) 계산
+	/// ∂(dv)/∂(grav_error): 중력 nominal 값은 3D지만 error-state는 S2 접평면의 2D이다.
+	/// 그래서 dv(3차원)가 gravity error(2차원)에 대해 어떻게 변하는지 나타내는 3x2 Jacobian이 필요하다.
+	/// S2_Mx는 현재 중력 벡터 위치에서 2D tangent error를 3D 중력 변화량으로 올려주는 basis를 만든다.
 	Eigen::Matrix<state_ikfom::scalar, 2, 1> vec = Eigen::Matrix<state_ikfom::scalar, 2, 1>::Zero();
 	Eigen::Matrix<state_ikfom::scalar, 3, 2> grav_matrix;
 	s.S2_Mx(grav_matrix, vec, 21);
+	/// velocity dynamics에는 3D 중력이 직접 더해지므로, 이 3x2 basis가 그대로 ∂(dv)/∂(grav_error)가 된다.
 	cov.template block<3, 2>(12, 21) =  grav_matrix; 
 	
 	/// ∂(drot)/∂(bg): 각속도 변화가 자이로 바이어스에 의존
